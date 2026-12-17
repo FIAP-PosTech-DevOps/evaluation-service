@@ -1,12 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 // Fluxo completo do GET /evaluate: cache no Redis, chamada aos serviços de
@@ -164,7 +169,7 @@ func TestEnviaEventoParaOSQS(t *testing.T) {
 	cliente, recebidos := fakeSQS(t, http.StatusOK)
 	app := &App{SqsSvc: cliente, SqsQueueURL: "https://sqs.us-east-1.amazonaws.com/000000000000/eventos"}
 
-	app.sendEvaluationEvent("user-42", "novo-checkout", true)
+	app.sendEvaluationEvent(context.Background(), "user-42", "novo-checkout", true)
 
 	corpo := <-recebidos
 	for _, trecho := range []string{`"QueueUrl":"https://sqs.us-east-1.amazonaws.com/000000000000/eventos"`, `novo-checkout`, `user-42`} {
@@ -174,17 +179,40 @@ func TestEnviaEventoParaOSQS(t *testing.T) {
 	}
 }
 
+// O contexto de trace vai nos MessageAttributes: é o que liga o span do
+// evaluation-service ao do analytics-service, que consome a fila.
+func TestEventoLevaOTraceparentNaMensagem(t *testing.T) {
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	tp := sdktrace.NewTracerProvider()
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	ctx, span := tp.Tracer("teste").Start(context.Background(), "GET /evaluate")
+	defer span.End()
+
+	cliente, recebidos := fakeSQS(t, http.StatusOK)
+	app := &App{SqsSvc: cliente, SqsQueueURL: "https://sqs.us-east-1.amazonaws.com/000000000000/eventos"}
+
+	app.sendEvaluationEvent(ctx, "user-42", "novo-checkout", true)
+
+	corpo := <-recebidos
+	traceID := span.SpanContext().TraceID().String()
+	for _, trecho := range []string{`"MessageAttributes"`, `"traceparent"`, traceID} {
+		if !strings.Contains(corpo, trecho) {
+			t.Errorf("mensagem sem %s: %s", trecho, corpo)
+		}
+	}
+}
+
 func TestErroDoSQSNaoDerrubaOServico(t *testing.T) {
 	cliente, recebidos := fakeSQS(t, http.StatusBadRequest)
 	app := &App{SqsSvc: cliente, SqsQueueURL: "https://sqs.us-east-1.amazonaws.com/000000000000/nao-existe"}
 
-	app.sendEvaluationEvent("user-42", "novo-checkout", false) // só registra o erro no log
+	app.sendEvaluationEvent(context.Background(), "user-42", "novo-checkout", false) // só registra o erro no log
 
 	<-recebidos
 }
 
 func TestSemSQSConfiguradoSoRegistraNoLog(t *testing.T) {
-	(&App{}).sendEvaluationEvent("user-42", "novo-checkout", true)
+	(&App{}).sendEvaluationEvent(context.Background(), "user-42", "novo-checkout", true)
 }
 
 func TestWriteJSONComValorInvalido(t *testing.T) {

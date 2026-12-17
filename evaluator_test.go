@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"testing"
 )
@@ -34,7 +35,7 @@ func TestRunEvaluationLogic(t *testing.T) {
 	}
 	for _, c := range casos {
 		t.Run(c.nome, func(t *testing.T) {
-			if got := app.runEvaluationLogic(c.info, "user-42"); got != c.want {
+			if got := app.runEvaluationLogic(context.Background(), c.info, "user-42"); got != c.want {
 				t.Errorf("resultado = %v, esperado %v", got, c.want)
 			}
 		})

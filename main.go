@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -12,10 +15,10 @@ import (
 	"github.com/aws/aws-sdk-go/service/sqs"
 	"github.com/go-redis/redis/v8"
 	"github.com/joho/godotenv"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
-
-// Contexto global para o Redis
-var ctx = context.Background()
 
 // App struct para injeção de dependência
 type App struct {
@@ -29,6 +32,17 @@ type App struct {
 
 func main() {
 	_ = godotenv.Load() // Carrega .env para dev local
+
+	// O contexto é cancelado no SIGTERM que o Kubernetes manda ao remover o
+	// pod (rollout, scale down, self-healing): dá tempo de terminar as
+	// requisições em curso e de enviar os últimos spans ao Collector.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	shutdownTelemetry, err := setupTelemetry(ctx, "evaluation-service")
+	if err != nil {
+		log.Fatalf("Não foi possível iniciar a telemetria: %v", err)
+	}
 
 	// --- Configuração ---
 	port := os.Getenv("PORT")
@@ -97,9 +111,12 @@ func main() {
 		log.Println("Cliente SQS inicializado com sucesso.")
 	}
 
-	// Cliente HTTP (com timeout)
+	// Cliente HTTP (com timeout). O transport do otelhttp cria um span de
+	// cliente por chamada e injeta o header `traceparent`: é isso que liga
+	// o trace do evaluation-service aos do flag-service e do targeting-service.
 	httpClient := &http.Client{
-		Timeout: 5 * time.Second,
+		Timeout:   5 * time.Second,
+		Transport: otelhttp.NewTransport(http.DefaultTransport),
 	}
 
 	// Cria a instância da App
@@ -123,17 +140,60 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	log.Printf("Serviço de Avaliação (Go) rodando na porta %s", port)
-	if err := server.ListenAndServe(); err != nil {
-		log.Fatal(err)
+	serverErr := make(chan error, 1)
+	go func() {
+		log.Printf("Serviço de Avaliação (Go) rodando na porta %s", port)
+		serverErr <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serverErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("Servidor parou com erro: %v", err)
+		}
+	case <-ctx.Done():
+		log.Println("Sinal de desligamento recebido: encerrando o servidor.")
 	}
+
+	// Desligamento gracioso: termina as requisições em curso e só então
+	// envia o que restou de spans e métricas.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Erro ao encerrar o servidor HTTP: %v", err)
+	}
+	if err := shutdownTelemetry(shutdownCtx); err != nil {
+		log.Printf("Erro ao encerrar a telemetria: %v", err)
+	}
+	_ = rdb.Close()
 }
 
 // routes registra as rotas da API. Fica separado do main para os testes
 // exercitarem o roteamento real sem Redis nem SQS.
+//
+// Cada rota de negócio é envolvida pelo otelhttp: um span de servidor por
+// requisição, com nome "GET /evaluate" (baixa cardinalidade) e o contexto de
+// trace extraído do header `traceparent`, se vier. O /health fica de fora de
+// propósito: as probes do Kubernetes batem nele a cada poucos segundos e só
+// gerariam ruído no APM e nas métricas de taxa de requisições.
 func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", a.healthHandler)
-	mux.HandleFunc("/evaluate", a.evaluationHandler)
+	mux.Handle("/evaluate", traced("/evaluate", http.HandlerFunc(a.evaluationHandler)))
 	return mux
+}
+
+// traced instrumenta um handler com o otelhttp usando a rota como nome. O
+// atributo http.route vira dimensão das métricas geradas a partir dos spans
+// (connector spanmetrics do Collector): taxa, erros e latência por rota.
+func traced(route string, h http.Handler) http.Handler {
+	withRoute := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trace.SpanFromContext(r.Context()).SetAttributes(attribute.String("http.route", route))
+		h.ServeHTTP(w, r)
+	})
+	return otelhttp.NewHandler(withRoute, route,
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			return r.Method + " " + route
+		}),
+	)
 }

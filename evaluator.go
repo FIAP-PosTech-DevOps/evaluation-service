@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/binary"
 	"encoding/json"
@@ -17,37 +18,37 @@ import (
 const cacheTTL = 30 * time.Second
 
 // getDecision é o wrapper principal
-func (a *App) getDecision(userID, flagName string) (bool, error) {
+func (a *App) getDecision(ctx context.Context, userID, flagName string) (bool, error) {
 	// 1. Obter os dados da flag (do cache ou dos serviços)
-	info, err := a.getCombinedFlagInfo(flagName)
+	info, err := a.getCombinedFlagInfo(ctx, flagName)
 	if err != nil {
 		return false, err
 	}
 
 	// 2. Executar a lógica de avaliação
-	return a.runEvaluationLogic(info, userID), nil
+	return a.runEvaluationLogic(ctx, info, userID), nil
 }
 
 // getCombinedFlagInfo busca os dados no Redis, com fallback para os microsserviços
-func (a *App) getCombinedFlagInfo(flagName string) (*CombinedFlagInfo, error) {
+func (a *App) getCombinedFlagInfo(ctx context.Context, flagName string) (*CombinedFlagInfo, error) {
 	cacheKey := fmt.Sprintf("flag_info:%s", flagName)
 
 	// 1. Tentar buscar do Cache (Redis)
-	val, err := a.RedisClient.Get(ctx, cacheKey).Result()
+	val, err := a.redisGet(ctx, cacheKey)
 	if err == nil {
 		// Cache HIT
 		var info CombinedFlagInfo
 		if err := json.Unmarshal([]byte(val), &info); err == nil {
-			log.Printf("Cache HIT para flag '%s'", flagName)
+			logf(ctx, "Cache HIT para flag '%s'", flagName)
 			return &info, nil
 		}
 		// Se o unmarshal falhar, trata como cache miss
-		log.Printf("Erro ao desserializar cache para flag '%s': %v", flagName, err)
+		logf(ctx, "Erro ao desserializar cache para flag '%s': %v", flagName, err)
 	}
 
-	log.Printf("Cache MISS para flag '%s'", flagName)
+	logf(ctx, "Cache MISS para flag '%s'", flagName)
 	// 2. Cache MISS - Buscar dos serviços
-	info, err := a.fetchFromServices(flagName)
+	info, err := a.fetchFromServices(ctx, flagName)
 	if err != nil {
 		return nil, err
 	}
@@ -56,8 +57,8 @@ func (a *App) getCombinedFlagInfo(flagName string) (*CombinedFlagInfo, error) {
 	jsonData, err := json.Marshal(info)
 	if err == nil {
 		// Falha ao gravar no cache não impede a resposta: só registra.
-		if err := a.RedisClient.Set(ctx, cacheKey, jsonData, cacheTTL).Err(); err != nil {
-			log.Printf("Erro ao gravar cache da flag '%s': %v", flagName, err)
+		if err := a.redisSet(ctx, cacheKey, jsonData, cacheTTL); err != nil {
+			logf(ctx, "Erro ao gravar cache da flag '%s': %v", flagName, err)
 		}
 	}
 
@@ -65,7 +66,7 @@ func (a *App) getCombinedFlagInfo(flagName string) (*CombinedFlagInfo, error) {
 }
 
 // fetchFromServices busca dados do flag-service e targeting-service concorrentemente
-func (a *App) fetchFromServices(flagName string) (*CombinedFlagInfo, error) {
+func (a *App) fetchFromServices(ctx context.Context, flagName string) (*CombinedFlagInfo, error) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -76,13 +77,13 @@ func (a *App) fetchFromServices(flagName string) (*CombinedFlagInfo, error) {
 	// Goroutine 1: Buscar do flag-service
 	go func() {
 		defer wg.Done()
-		flagInfo, flagErr = a.fetchFlag(flagName)
+		flagInfo, flagErr = a.fetchFlag(ctx, flagName)
 	}()
 
 	// Goroutine 2: Buscar do targeting-service
 	go func() {
 		defer wg.Done()
-		ruleInfo, ruleErr = a.fetchRule(flagName)
+		ruleInfo, ruleErr = a.fetchRule(ctx, flagName)
 	}()
 
 	wg.Wait()
@@ -91,7 +92,7 @@ func (a *App) fetchFromServices(flagName string) (*CombinedFlagInfo, error) {
 		return nil, flagErr
 	}
 	if ruleErr != nil {
-		log.Printf("Aviso: Nenhuma regra de segmentação encontrada para '%s'. Usando padrão.", flagName)
+		logf(ctx, "Aviso: Nenhuma regra de segmentação encontrada para '%s'. Usando padrão.", flagName)
 	}
 
 	return &CombinedFlagInfo{
@@ -101,10 +102,10 @@ func (a *App) fetchFromServices(flagName string) (*CombinedFlagInfo, error) {
 }
 
 // fetchFlag (função helper)
-func (a *App) fetchFlag(flagName string) (*Flag, error) {
+func (a *App) fetchFlag(ctx context.Context, flagName string) (*Flag, error) {
 	url := fmt.Sprintf("%s/flags/%s", a.FlagServiceURL, flagName)
 
-	resp, err := a.authorizedGet(url)
+	resp, err := a.authorizedGet(ctx, url)
 	if err != nil {
 		return nil, fmt.Errorf("erro ao chamar flag-service: %w", err)
 	}
@@ -128,9 +129,9 @@ func (a *App) fetchFlag(flagName string) (*Flag, error) {
 	return &flag, nil
 }
 
-func (a *App) fetchRule(flagName string) (*TargetingRule, error) {
+func (a *App) fetchRule(ctx context.Context, flagName string) (*TargetingRule, error) {
 	url := fmt.Sprintf("%s/rules/%s", a.TargetingServiceURL, flagName)
-	resp, err := a.authorizedGet(url)
+	resp, err := a.authorizedGet(ctx, url)
 	if err != nil {
 		return nil, fmt.Errorf("erro ao chamar targeting-service: %w", err)
 	}
@@ -155,8 +156,10 @@ func (a *App) fetchRule(flagName string) (*TargetingRule, error) {
 }
 
 // authorizedGet faz um GET com a SERVICE_API_KEY no header Authorization.
-func (a *App) authorizedGet(url string) (*http.Response, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+// O contexto leva o span da requisição atual: o transport do otelhttp (main.go)
+// usa esse span como pai e injeta o `traceparent` no request.
+func (a *App) authorizedGet(ctx context.Context, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +174,7 @@ func closeBody(resp *http.Response) {
 }
 
 // runEvaluationLogic é onde a decisão é tomada
-func (a *App) runEvaluationLogic(info *CombinedFlagInfo, userID string) bool {
+func (a *App) runEvaluationLogic(ctx context.Context, info *CombinedFlagInfo, userID string) bool {
 	if info.Flag == nil || !info.Flag.IsEnabled {
 		return false
 	}
@@ -186,7 +189,7 @@ func (a *App) runEvaluationLogic(info *CombinedFlagInfo, userID string) bool {
 		// Converte o 'value' (que é interface{}) para float64
 		percentage, ok := rule.Value.(float64)
 		if !ok {
-			log.Printf("Erro: valor da regra de porcentagem não é um número para a flag '%s'", info.Flag.Name)
+			logf(ctx, "Erro: valor da regra de porcentagem não é um número para a flag '%s'", info.Flag.Name)
 			return false
 		}
 
